@@ -40,21 +40,21 @@ jobs:
         run: |
           mkdir -p dist
           if [ "${{ inputs.init_db }}" = "true" ]; then
-            if gh release view db --json assets --jq '.assets[].name' 2>/dev/null | grep -qx leaderboard.sqlite; then
+            if gh release view db --json assets --jq '.assets[].name' 2>/dev/null | grep -qx accounts.sqlite; then
               echo "DB already exists in release 'db', refusing to re-init" >&2
               exit 1
             fi
             gh release view db >/dev/null 2>&1 || \
-              gh release create db --title "Leaderboard DB" --notes "Auto-updated by build.yml" \
+              gh release create db --title "BelaGuesser Accounts DB" --notes "Auto-updated by build.yml" \
                 --latest=false --target "$GITHUB_SHA"
           else
-            gh release download db --pattern leaderboard.sqlite --dir dist
+            gh release download db --pattern accounts.sqlite --dir dist
           fi
 
       - run: python scripts/build.py
 
       - name: Save DB to release
-        run: gh release upload db dist/leaderboard.sqlite dist/leaderboard.sqlite.sha256 --clobber
+        run: gh release upload db dist/accounts.sqlite dist/accounts.sqlite.sha256 --clobber
 
       - name: Close processed issues
         run: python scripts/build.py --close

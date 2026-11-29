@@ -9,7 +9,7 @@ from pathlib import Path
 from common import Event, parse_issue
 
 DIST = Path("dist")
-DB = DIST / "leaderboard.sqlite"
+DB = DIST / "accounts.sqlite"
 APPLIED = Path(".applied.json")
 
 SCHEMA = """
@@ -69,7 +69,7 @@ def build() -> None:
     APPLIED.write_text(json.dumps([n for n, _, _ in batches]), "utf-8")
 
     sha = hashlib.sha256(DB.read_bytes()).hexdigest()
-    (DIST / "leaderboard.sqlite.sha256").write_text(f"{sha}  leaderboard.sqlite\n", "utf-8")
+    (DIST / "accounts.sqlite.sha256").write_text(f"{sha}  accounts.sqlite\n", "utf-8")
     print(f"OK: {players_cnt} players, {applied_events} new event(s) from {len(batches)} issue(s)")
 
 
