@@ -1,0 +1,33 @@
+name: Update DB
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      init_db: { description: 'Initialize empty DB (first run only)', type: boolean, default: false }
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: update-db
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  update-db:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.issue.title, '[updates from ')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12', cache: 'pip' }
+      - run: pip install -r requirements.txt
+      - env:
+          INIT_DB: ${{ inputs.init_db }}
+        run: python update_db.py
