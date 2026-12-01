@@ -21,6 +21,18 @@ TITLE_RE = re.compile(
 MAX_BYTES = 64 * 1024
 MAX_LINES = 100
 
+RED = "d73a4a"
+GREEN = "0e8a16"
+LABELS: dict[str, tuple[str, str]] = {
+    "bad title format": (RED, "Issue title does not match [updates from <server>] <uuid> <sig>"),
+    "unknown server": (RED, "Server name is not listed in trusted_servers.json"),
+    "body too large": (RED, f"Issue body exceeds the {MAX_BYTES // 1024} KiB size limit"),
+    "bad signature": (RED, "Ed25519 signature verification failed"),
+    "invalid event count": (RED, f"Expected 1..{MAX_LINES} non-empty JSONL event lines"),
+    "invalid event": (RED, "One or more event lines failed JSON schema validation"),
+    "processed": (GREEN, "Update batch has been processed"),
+}
+
 TRUSTED_SERVERS = Path("trusted_servers.json")
 DIST = Path("dist")
 DB = DIST / "accounts.sqlite"
@@ -49,37 +61,45 @@ class Event(BaseModel):
     elo: int = Field(ge=-500, le=500)
 
 
+class RejectError(ValueError):
+    """Issue validation error carrying the GitHub rejection label name."""
+
+    def __init__(self, label: str, message: str | None = None) -> None:
+        super().__init__(message or label)
+        self.label = label
+
+
 def parse_issue(title: str, body: str, trusted: dict[str, str]) -> tuple[str, list[Event]]:
     """Validate issue title, Ed25519 signature, and JSONL event lines."""
     m = TITLE_RE.fullmatch(title.strip())
     if not m:
-        raise ValueError("bad title format")
+        raise RejectError("bad title format")
     server, nonce, sig = m.groups()
 
     if server not in trusted:
-        raise ValueError(f"unknown server '{server}'")
+        raise RejectError("unknown server", f"unknown server '{server}'")
 
     body = body.replace("\r\n", "\n").strip()
     raw = body.encode()
     if len(raw) > MAX_BYTES:
-        raise ValueError("body too large")
+        raise RejectError("body too large")
     payload = f"{server}|{nonce}|{hashlib.sha256(raw).hexdigest()}".encode()
     try:
         VerifyKey(bytes.fromhex(trusted[server])).verify(payload, bytes.fromhex(sig))
     except BadSignatureError:
-        raise ValueError("bad signature") from None
+        raise RejectError("bad signature") from None
 
     lines = [l.strip() for l in body.split("\n")]
     lines = [l for l in lines if l and not l.startswith("```")]
     if not 1 <= len(lines) <= MAX_LINES:
-        raise ValueError(f"expected 1..{MAX_LINES} event lines")
+        raise RejectError("invalid event count", f"expected 1..{MAX_LINES} event lines")
 
     events = []
     for i, line in enumerate(lines, 1):
         try:
             events.append(Event.model_validate_json(line))
         except ValueError:
-            raise ValueError(f"line {i}: invalid event") from None
+            raise RejectError("invalid event", f"line {i}: invalid event") from None
     return nonce, events
 
 
@@ -91,6 +111,23 @@ def gh(*args: str, capture: bool = False) -> str:
         text=True,
     )
     return res.stdout or ""
+
+
+def ensure_label(name: str, ensured: set[str]) -> None:
+    """Create or update a GitHub label once per run."""
+    if name in ensured:
+        return
+    color, description = LABELS[name]
+    gh("label", "create", name, "--color", color, "--description", description, "--force")
+    ensured.add(name)
+
+
+def close_with_label(issue_number: int, label: str, reason: str, ensured: set[str]) -> None:
+    """Apply a status label and close the issue without leaving a comment."""
+    ensure_label(label, ensured)
+    n = str(issue_number)
+    gh("issue", "edit", n, "--add-label", label)
+    gh("issue", "close", n, "--reason", reason)
 
 
 def prepare_db(init_db: bool) -> None:
@@ -122,8 +159,10 @@ def prepare_db(init_db: bool) -> None:
     gh(*args)
 
 
-def collect() -> list[tuple[int, str, list[Event]]]:
+def collect(ensured: set[str] | None = None) -> list[tuple[int, str, list[Event]]]:
     """Fetch open update issues, close invalid ones, and return verified batches."""
+    if ensured is None:
+        ensured = set()
     trusted = json.loads(TRUSTED_SERVERS.read_text("utf-8"))
     issues = json.loads(gh(
         "issue", "list", "--state", "open",
@@ -136,9 +175,9 @@ def collect() -> list[tuple[int, str, list[Event]]]:
             continue
         try:
             nonce, events = parse_issue(it["title"], it["body"] or "", trusted)
-        except ValueError as e:
-            gh("issue", "close", str(it["number"]), "--reason", "not planned",
-               "--comment", f"Rejected: {e}")
+        except RejectError as e:
+            print(f"Rejected #{it['number']}: {e}")
+            close_with_label(it["number"], e.label, "not planned", ensured)
             continue
         batches.append((it["number"], nonce, events))
     return batches
@@ -146,7 +185,8 @@ def collect() -> list[tuple[int, str, list[Event]]]:
 
 def update_db() -> None:
     init_db = os.environ.get("INIT_DB") == "true"
-    batches = collect()
+    ensured: set[str] = set()
+    batches = collect(ensured)
     if not batches and not init_db:
         print("Nothing to do: no pending update issues")
         return
@@ -171,7 +211,7 @@ def update_db() -> None:
         gh("release", "upload", RELEASE_TAG, str(DB), str(SHA), "--clobber")
 
     for n, _, _ in batches:
-        gh("issue", "close", str(n), "--reason", "completed", "--comment", "Processed.")
+        close_with_label(n, "processed", "completed", ensured)
 
     print(f"OK: {players_cnt} players, {applied_events} new event(s) from {len(batches)} issue(s)")
 
