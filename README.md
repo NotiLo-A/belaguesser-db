@@ -67,7 +67,7 @@ Plain JSONL, `1` to `100` lines, max `65536` UTF-8 bytes total:
 - `player` — string matching `^[A-Za-z0-9+/=_-]{32,128}$`
 - `elo` — integer delta in `[-500, 500]`
 
-Use `\n` line endings and avoid Markdown code fences or leading/trailing whitespace — the raw body text is hashed as-is after trimming.
+Use `\n` line endings and avoid Markdown code fences or leading/trailing whitespace - the raw body text is hashed as-is after trimming.
 
 ### Status
 
