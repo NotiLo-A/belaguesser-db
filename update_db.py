@@ -23,6 +23,8 @@ TITLE_RE = re.compile(
     r"([0-9a-f]{128})"
 )
 PLAYER_RE = re.compile(r"[A-Za-z0-9+/=_-]{32,128}")
+USERNAME_RE = re.compile(r"[A-Za-z0-9]{1,10}")
+INT_RE = re.compile(r"-?[0-9]+")
 ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
 MAX_BYTES = 64 * 1024
 API_WORKERS = 8
@@ -33,8 +35,10 @@ LABELS = {
     "unknown server": (RED, "Server name is not listed in trusted_servers.json"),
     "body too large": (RED, f"Issue body exceeds the {MAX_BYTES // 1024} KiB size limit"),
     "bad signature": (RED, "Ed25519 signature verification failed"),
-    "invalid event count": (RED, "Expected at least 1 non-empty JSONL event line"),
-    "invalid event": (RED, "One or more event lines failed JSON schema validation"),
+    "invalid event count": (RED, "Expected at least 1 non-empty event line"),
+    "invalid event": (RED, "One or more event lines failed format or value validation"),
+    "duplicate player": (RED, "The same player appears more than once in the issue"),
+    "impossible event": (RED, "One or more events conflict with the current database state"),
     "processed": (GREEN, "Update batch has been processed"),
 }
 
@@ -48,6 +52,7 @@ RELEASE_TAG = "db"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS players (
     player TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
     elo INTEGER NOT NULL DEFAULT 1000,
     matches INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
@@ -55,22 +60,38 @@ CREATE TABLE IF NOT EXISTS batches (
     nonce TEXT PRIMARY KEY
 ) WITHOUT ROWID;
 """
-UPSERT = """
-INSERT INTO players (player, elo, matches) VALUES (?1, MAX(0, 1000 + ?2), 1)
-ON CONFLICT(player) DO UPDATE SET elo = MAX(0, elo + ?2), matches = matches + 1
-"""
+CREATE_SQL = "INSERT OR IGNORE INTO players (player, username, elo, matches) VALUES (?, ?, MAX(0, 1000 + ?), ?)"
+RENAME_SQL = "UPDATE players SET username = ? WHERE player = ?"
+ELO_SQL = "UPDATE players SET elo = MAX(0, elo + ?), matches = matches + ? WHERE player = ?"
+DELETE_SQL = "DELETE FROM players WHERE player = ?"
+
+
+class Event(NamedTuple):
+    op: str
+    player: str
+    username: str | None = None
+    matches: int | None = None
+    elo: int | None = None
 
 
 class Batch(NamedTuple):
     issue: dict[str, Any]
     nonce: str
-    events: list[tuple[str, int]]
+    events: list[Event]
+
+
+class CloseItem(NamedTuple):
+    issue: dict[str, Any]
+    label: str
+    reason: str
+    comment: str | None = None
 
 
 class RejectError(ValueError):
-    def __init__(self, label: str, message: str | None = None) -> None:
+    def __init__(self, label: str, message: str | None = None, comment: str | None = None) -> None:
         super().__init__(message or label)
         self.label = label
+        self.comment = comment
 
 
 class ApiError(RuntimeError):
@@ -99,20 +120,63 @@ def verify_ed25519(pubkey_hex: str, payload: bytes, sig_hex: str) -> bool:
         return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
-def parse_event(line: str) -> tuple[str, int]:
-    obj = json.loads(line)
-    if not isinstance(obj, dict):
-        raise ValueError("event must be a JSON object")
-    player, elo = obj.get("player"), obj.get("elo")
-    if not isinstance(player, str) or not PLAYER_RE.fullmatch(player):
+def parse_int(token: str, lo: int, hi: int, name: str) -> int:
+    if not INT_RE.fullmatch(token):
+        raise ValueError(f"invalid {name}")
+    value = int(token)
+    if not lo <= value <= hi:
+        raise ValueError(f"{name} out of range")
+    return value
+
+
+def parse_event(line: str) -> Event:
+    parts = line.split(" ")
+    if len(parts) < 2 or not PLAYER_RE.fullmatch(parts[1]):
         raise ValueError("invalid player")
-    if isinstance(elo, bool) or not isinstance(elo, int) or not -500 <= elo <= 500:
-        raise ValueError("invalid elo")
-    return player, elo
+    op, player = parts[0], parts[1]
+
+    if op == "+" and len(parts) == 5:
+        username = parts[2]
+        if not USERNAME_RE.fullmatch(username):
+            raise ValueError("invalid username")
+        matches = parse_int(parts[3], 1, 100, "matches")
+        elo = parse_int(parts[4], -500, 500, "elo")
+        return Event("create", player, username=username, matches=matches, elo=elo)
+
+    if op == "~" and len(parts) == 3:
+        username = parts[2]
+        if not USERNAME_RE.fullmatch(username):
+            raise ValueError("invalid username")
+        return Event("rename", player, username=username)
+
+    if op == "~" and len(parts) == 4:
+        matches = parse_int(parts[2], 0, 100, "matches")
+        elo = parse_int(parts[3], -500, 500, "elo")
+        return Event("elo", player, matches=matches, elo=elo)
+
+    if op == "-" and len(parts) == 2:
+        return Event("delete", player)
+
+    raise ValueError("invalid event format")
 
 
-def parse_issue(title: str, body: str, trusted: dict[str, str]) -> tuple[str, list[tuple[str, int]]]:
-    """Validate issue title, Ed25519 signature, and JSONL event lines."""
+def format_comment(header: str, items: list[str]) -> str:
+    lines = [header]
+    size = len(header)
+    for idx, item in enumerate(items):
+        line = f"- {item}"
+        remaining = len(items) - idx - 1
+        reserve = len(f"\n... and {remaining + 1} more") if remaining else 0
+        if size + 1 + len(line) + reserve > MAX_BYTES:
+            lines.append(f"... and {len(items) - idx} more")
+            break
+        lines.append(line)
+        size += 1 + len(line)
+    return "\n".join(lines)
+
+
+def parse_issue(title: str, body: str, trusted: dict[str, str]) -> tuple[str, list[Event]]:
+    """Validate issue title, Ed25519 signature, and event lines."""
     m = TITLE_RE.fullmatch(title.strip())
     if not m:
         raise RejectError("bad title format")
@@ -133,13 +197,52 @@ def parse_issue(title: str, body: str, trusted: dict[str, str]) -> tuple[str, li
     if not lines:
         raise RejectError("invalid event count", "expected at least 1 event line")
 
-    events = []
+    seen_players: set[str] = set()
+    dup_players: dict[str, None] = {}
+    events: list[Event] = []
     for i, line in enumerate(lines, 1):
         try:
-            events.append(parse_event(line))
-        except ValueError:
-            raise RejectError("invalid event", f"line {i}: invalid event") from None
+            event = parse_event(line)
+        except ValueError as e:
+            raise RejectError("invalid event", f"line {i}: {e}") from None
+        if event.player in seen_players:
+            dup_players[event.player] = None
+        else:
+            seen_players.add(event.player)
+        events.append(event)
+    if dup_players:
+        dups = list(dup_players)
+        comment = format_comment("Duplicate player(s):", [f"`{p}`" for p in dups])
+        raise RejectError("duplicate player", f"duplicate player(s): {', '.join(dups)}", comment)
     return nonce, events
+
+
+def apply_events(conn: sqlite3.Connection, events: list[Event]) -> None:
+    """Apply all events in a batch or raise RejectError listing all state conflicts."""
+    problems: list[tuple[str, str]] = []
+    for ev in events:
+        if ev.op == "create":
+            cur = conn.execute(CREATE_SQL, (ev.player, ev.username, ev.elo, ev.matches))
+            if cur.rowcount != 1:
+                problems.append((ev.player, "already exists"))
+        elif ev.op == "rename":
+            cur = conn.execute(RENAME_SQL, (ev.username, ev.player))
+            if cur.rowcount != 1:
+                problems.append((ev.player, "does not exist"))
+        elif ev.op == "elo":
+            cur = conn.execute(ELO_SQL, (ev.elo, ev.matches, ev.player))
+            if cur.rowcount != 1:
+                problems.append((ev.player, "does not exist"))
+        elif ev.op == "delete":
+            cur = conn.execute(DELETE_SQL, (ev.player,))
+            if cur.rowcount != 1:
+                problems.append((ev.player, "does not exist"))
+        else:
+            raise AssertionError(f"unexpected op: {ev.op}")
+    if problems:
+        summary = ", ".join(f"{p} ({reason})" for p, reason in problems)
+        comment = format_comment("Impossible event(s):", [f"`{p}` ({reason})" for p, reason in problems])
+        raise RejectError("impossible event", f"impossible event(s): {summary}", comment)
 
 
 def gh(*args: str, capture: bool = False) -> str:
@@ -224,16 +327,17 @@ def ensure_labels(cfg: tuple[str, str, str], names: set[str], existing: set[str]
     existing.update(missing)
 
 
-def close_issues(cfg: tuple[str, str, str], items: list[tuple[dict[str, Any], str, str]], existing: set[str]) -> None:
-    """Apply status label and close each issue in a single parallel REST PATCH."""
+def close_issues(cfg: tuple[str, str, str], items: list[CloseItem], existing: set[str]) -> None:
+    """Post optional comment, apply status label, and close each issue in parallel."""
     if not items:
         return
-    ensure_labels(cfg, {label for _, label, _ in items}, existing)
+    ensure_labels(cfg, {item.label for item in items}, existing)
 
-    def close_one(item: tuple[dict[str, Any], str, str]) -> None:
-        issue, label, reason = item
-        labels = sorted({*(l["name"] for l in issue.get("labels", []) if l["name"] not in LABELS), label})
-        gh_api(cfg, "PATCH", f"/issues/{issue['number']}", {"state": "closed", "state_reason": reason, "labels": labels})
+    def close_one(item: CloseItem) -> None:
+        if item.comment:
+            gh_api(cfg, "POST", f"/issues/{item.issue['number']}/comments", {"body": item.comment})
+        labels = sorted({*(l["name"] for l in item.issue.get("labels", []) if l["name"] not in LABELS), item.label})
+        gh_api(cfg, "PATCH", f"/issues/{item.issue['number']}", {"state": "closed", "state_reason": item.reason, "labels": labels})
 
     run_parallel(close_one, items)
 
@@ -279,14 +383,14 @@ def collect(cfg: tuple[str, str, str]) -> tuple[list[Batch], set[str]]:
 
     trusted = json.loads(TRUSTED_SERVERS.read_text("utf-8"))
     batches: list[Batch] = []
-    rejected: list[tuple[dict[str, Any], str, str]] = []
+    rejected: list[CloseItem] = []
     for it in sorted(issues, key=lambda i: i["number"]):
         try:
             nonce, events = parse_issue(it["title"], it["body"] or "", trusted)
             batches.append(Batch(it, nonce, events))
         except RejectError as e:
             print(f"Rejected #{it['number']}: {e}")
-            rejected.append((it, e.label, "not_planned"))
+            rejected.append(CloseItem(it, e.label, "not_planned", e.comment))
 
     close_issues(cfg, rejected, existing_labels)
     return batches, existing_labels
@@ -304,12 +408,27 @@ def update_db() -> None:
     if init_db:
         ensure_labels(cfg, set(LABELS), existing_labels)
     applied_events = 0
-    with closing(sqlite3.connect(DB)) as conn, conn:
+    processed: list[Batch] = []
+    rejected: list[CloseItem] = []
+    with closing(sqlite3.connect(DB, isolation_level=None)) as conn:
         conn.executescript(SCHEMA)
         for batch in batches:
-            if conn.execute("INSERT OR IGNORE INTO batches VALUES (?)", (batch.nonce,)).rowcount:
-                conn.executemany(UPSERT, batch.events)
-                applied_events += len(batch.events)
+            conn.execute("BEGIN")
+            try:
+                if conn.execute("INSERT OR IGNORE INTO batches VALUES (?)", (batch.nonce,)).rowcount:
+                    apply_events(conn, batch.events)
+                    applied_events += len(batch.events)
+                conn.execute("COMMIT")
+                processed.append(batch)
+            except RejectError as e:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                print(f"Rejected #{batch.issue['number']}: {e}")
+                rejected.append(CloseItem(batch.issue, e.label, "not_planned", e.comment))
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
         players_cnt = conn.execute("SELECT COUNT(*) FROM players").fetchone()[0]
 
     if init_db or applied_events:
@@ -318,8 +437,12 @@ def update_db() -> None:
         SHA.write_text(f"{sha}  {DB.name}\n", "utf-8")
         gh("release", "upload", RELEASE_TAG, str(DB), str(SHA), "-R", cfg[1], "--clobber")
 
-    close_issues(cfg, [(b.issue, "processed", "completed") for b in batches], existing_labels)
-    print(f"OK: {players_cnt} players, {applied_events} new event(s) from {len(batches)} issue(s)")
+    to_close = [CloseItem(b.issue, "processed", "completed") for b in processed] + rejected
+    close_issues(cfg, to_close, existing_labels)
+    print(
+        f"OK: {players_cnt} players, {applied_events} new event(s) from {len(processed)} issue(s)"
+        + (f", {len(rejected)} rejected" if rejected else "")
+    )
 
 
 if __name__ == "__main__":
