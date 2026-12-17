@@ -25,7 +25,6 @@ TITLE_RE = re.compile(
 PLAYER_RE = re.compile(r"[A-Za-z0-9+/=_-]{32,128}")
 ED25519_PREFIX = bytes.fromhex("302a300506032b6570032100")
 MAX_BYTES = 64 * 1024
-MAX_LINES = 100
 API_WORKERS = 8
 
 RED, GREEN = "d73a4a", "0e8a16"
@@ -34,7 +33,7 @@ LABELS = {
     "unknown server": (RED, "Server name is not listed in trusted_servers.json"),
     "body too large": (RED, f"Issue body exceeds the {MAX_BYTES // 1024} KiB size limit"),
     "bad signature": (RED, "Ed25519 signature verification failed"),
-    "invalid event count": (RED, f"Expected 1..{MAX_LINES} non-empty JSONL event lines"),
+    "invalid event count": (RED, "Expected at least 1 non-empty JSONL event line"),
     "invalid event": (RED, "One or more event lines failed JSON schema validation"),
     "processed": (GREEN, "Update batch has been processed"),
 }
@@ -131,8 +130,8 @@ def parse_issue(title: str, body: str, trusted: dict[str, str]) -> tuple[str, li
         raise RejectError("bad signature")
 
     lines = [l for l in (s.strip() for s in body.split("\n")) if l and not l.startswith("```")]
-    if not 1 <= len(lines) <= MAX_LINES:
-        raise RejectError("invalid event count", f"expected 1..{MAX_LINES} event lines")
+    if not lines:
+        raise RejectError("invalid event count", "expected at least 1 event line")
 
     events = []
     for i, line in enumerate(lines, 1):

@@ -57,7 +57,7 @@ Sign the UTF-8 bytes of:
 
 ### Body
 
-Plain JSONL, `1` to `100` lines, max `65536` UTF-8 bytes total:
+Plain JSONL, at least `1` line, max `65536` UTF-8 bytes total:
 
 ```jsonl
 {"player":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","elo":18}
@@ -80,5 +80,5 @@ Open update issues are processed sequentially in the background and closed with 
 | `unknown server` | `<server>` is not in `trusted_servers.json` |
 | `body too large` | Body exceeds `65536` bytes |
 | `bad signature` | Ed25519 signature verification failed |
-| `invalid event count` | Event count is not between `1` and `100` |
+| `invalid event count` | Issue body contains no event lines |
 | `invalid event` | Invalid JSON or `player` / `elo` validation failed |
