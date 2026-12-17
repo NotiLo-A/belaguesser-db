@@ -18,6 +18,7 @@ Check `accounts.sqlite.sha256` (or the `ETag` header) before downloading `accoun
 ```sql
 CREATE TABLE players (
     player TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
     elo INTEGER NOT NULL DEFAULT 1000,
     matches INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
@@ -27,8 +28,7 @@ CREATE TABLE batches (
 ) WITHOUT ROWID;
 ```
 
-- Players with no applied events are absent from `players` - treat them as `elo = 1000`, `matches = 0`.
-- Each applied event adds `elo` delta to the player's rating (clamped to `>= 0`) and increments `matches` by `1`.
+- Accounts are explicitly created via `+` events (starting from `elo = MAX(0, 1000 + elo_delta)` and initial `matches`), updated via `~` events (`elo` clamped to `>= 0`), and removed via `-` events.
 - `batches` stores processed batch UUIDs (`nonce`).
 
 ## Writing
@@ -57,15 +57,33 @@ Sign the UTF-8 bytes of:
 
 ### Body
 
-Plain JSONL, `1` to `100` lines, max `65536` UTF-8 bytes total:
+Plain text, one space-separated event per line, at least `1` line, max `65536` UTF-8 bytes total:
 
-```jsonl
-{"player":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","elo":18}
-{"player":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=","elo":-18}
+```text
++ AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= Alice 1 15
+~ BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB= Bob123
+~ CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC= 5 115
+- DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=
 ```
 
-- `player` — string matching `^[A-Za-z0-9+/=_-]{32,128}$`
-- `elo` — integer delta in `[-500, 500]`
+Event formats:
+
+- `+ <player> <username> <matches> <elo>` - create a new account (requires at least 1 match; fails if `<player>` already exists)
+- `~ <player> <username>` - change username (fails if `<player>` does not exist)
+- `~ <player> <matches> <elo>` - apply match/Elo delta (fails if `<player>` does not exist)
+- `- <player>` - delete account (fails if `<player>` does not exist)
+
+Field constraints:
+
+- `<player>` - string matching `^[A-Za-z0-9+/=_-]{32,128}$`
+- `<username>` - ASCII Latin letters and digits only, length `1..10` (`^[A-Za-z0-9]{1,10}$`)
+- `<matches>` - integer delta in `[1, 100]` for `+` (account creation requires at least one game), `[0, 100]` for `~`
+- `<elo>` - integer delta in `[-500, 500]`
+
+Batch rules:
+
+- A `<player>` may appear at most once per issue.
+- Processing is atomic per issue: if any event fails validation or conflicts with the current database state, the entire issue is rejected and no changes from it are applied.
 
 Use `\n` line endings and avoid Markdown code fences or leading/trailing whitespace - the raw body text is hashed as-is after trimming.
 
@@ -80,5 +98,7 @@ Open update issues are processed sequentially in the background and closed with 
 | `unknown server` | `<server>` is not in `trusted_servers.json` |
 | `body too large` | Body exceeds `65536` bytes |
 | `bad signature` | Ed25519 signature verification failed |
-| `invalid event count` | Event count is not between `1` and `100` |
-| `invalid event` | Invalid JSON or `player` / `elo` validation failed |
+| `invalid event count` | Issue body contains no event lines |
+| `invalid event` | Invalid event syntax or `<player>` / `<username>` / `<matches>` / `<elo>` validation failed |
+| `duplicate player` | The same `<player>` appears more than once in the issue (affected players are posted in a comment) |
+| `impossible event` | An event conflicts with the current database state (affected players are posted in a comment) |
