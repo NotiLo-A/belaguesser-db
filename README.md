@@ -27,7 +27,7 @@ CREATE TABLE batches (
 ) WITHOUT ROWID;
 ```
 
-- Players with no applied events are absent from `players` — treat them as `elo = 1000`, `matches = 0`.
+- Players with no applied events are absent from `players` - treat them as `elo = 1000`, `matches = 0`.
 - Each applied event adds `elo` delta to the player's rating (clamped to `>= 0`) and increments `matches` by `1`.
 - `batches` stores processed batch UUIDs (`nonce`).
 
@@ -43,9 +43,9 @@ To submit match results, open a GitHub issue in this repository.
 [updates from <server>] <nonce> <signature>
 ```
 
-- `<server>` — registered server name (`1..64` chars, `[A-Za-z0-9_-]`)
-- `<nonce>` — lowercase UUID (`8-4-4-4-12` hex), unique per batch
-- `<signature>` — 64-byte Ed25519 signature in lowercase hex (`128` chars)
+- `<server>` - registered server name (`1..64` chars, `[A-Za-z0-9_-]`)
+- `<nonce>` - lowercase UUID (`8-4-4-4-12` hex), unique per batch
+- `<signature>` - 64-byte Ed25519 signature in lowercase hex (`128` chars)
 
 Sign the UTF-8 bytes of:
 
@@ -67,7 +67,7 @@ Plain JSONL, at least `1` line, max `65536` UTF-8 bytes total:
 - `player` — string matching `^[A-Za-z0-9+/=_-]{32,128}$`
 - `elo` — integer delta in `[-500, 500]`
 
-Use `\n` line endings and avoid Markdown code fences or leading/trailing whitespace — the raw body text is hashed as-is after trimming.
+Use `\n` line endings and avoid Markdown code fences or leading/trailing whitespace - the raw body text is hashed as-is after trimming.
 
 ### Status
 
